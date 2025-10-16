@@ -16,6 +16,9 @@
 #include <arpa/inet.h>
 #include <string.h>
 #include <ctype.h>
+//############## LLM Generated Code Begins ##############
+#include <signal.h>
+//############## LLM Generated Code Ends ################
 
 typedef struct storage{
 
@@ -31,5 +34,8 @@ extern storage * packets_captured[MAX_PACKETS];
 extern int captured_packets_length;
 extern int start_packet;
 extern pcap_t * interface_pointer;
+//############## LLM Generated Code Begins ##############
+extern volatile int keep_running;
+//############## LLM Generated Code Ends ################
 
 #endif

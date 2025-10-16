@@ -10,10 +10,16 @@ int captured_packets_length;
 int start_packet;
 pcap_t * interface_pointer;
 char * chosen_interface;
+//############## LLM Generated Code Begins ##############
+volatile int keep_running = 1;
+//############## LLM Generated Code Ends ################
 
 void ctrlC_handler(){
 
-
+//############## LLM Generated Code Begins ##############
+	printf("\n[C-Shark] Ctrl+C detected. Stopping capture...\n");
+	keep_running = 0;
+//############## LLM Generated Code Ends ################
 	if(interface_pointer){
 		
 		pcap_breakloop(interface_pointer);
@@ -57,29 +63,22 @@ void print_interfaces(pcap_if_t ** interfaces){ // prints all the interfaces giv
 	return;
 }
 
-int choose_interface(int choice, pcap_if_t ** interfaces, char ** response){ // allows you to choose an interface to sniff on
+int choose_interface(int choice, pcap_if_t ** interfaces, char ** response){
 
-	pcap_if_t * curr =  *interfaces;
+	pcap_if_t * curr = *interfaces;
 
-	while(choice > 1){
-		if(curr == NULL){
-			printf("Enter a valid number\n");
-			*response = NULL;
+	for(int i = 1; i<choice; i++){
+		if(curr->next){
+			curr = curr->next;
+		}else{
+			printf("Invalid choice\n");
 			return -1;
 		}
-		curr = curr->next;
-		choice --;
 	}
 
-	if(curr == NULL){
-		printf("Enter a valid number\n");
-		*response = NULL;
-		return -1;
-	}else{
-		printf("[C-Shark] Interface '%s' selected, What's next?\n ", curr->name);
-		strcpy(*response, curr->name);
-		return 0;
-	}
+	printf("[C-Shark] Interface '%s' selected, What's next?\n ", curr->name);
+
+	strcpy(*response, curr->name);
 
 	return 0;
 
@@ -118,7 +117,9 @@ int main(){
 
 	while(1){
 
-
+//############## LLM Generated Code Begins ##############
+		keep_running = 1; // Reset the flag for the next sniffing session
+//############## LLM Generated Code Ends ################
 		//1. Start Sniffing (All Packets)
 		// 2. Start Sniffing (With Filters) <-- To be implemented later
 		// 3. Inspect Last Session <-- To be implemented later
@@ -146,21 +147,13 @@ int main(){
 
 			inspect_handler();
 
-		}else{
+		}else if(choice == 4){
 			break;
 		}
 
-
 	}
 
-	pcap_freealldevs(*available_interfaces);
+	
 
-	for(int i = 0; i<MAX_PACKETS; i++){
-
-		free(packets_captured[i]->packet);
-		free(packets_captured[i]);
-
-	}
-
-	return 0;
 }
+

@@ -443,21 +443,100 @@ void inspect_payload_handler(int payload_length, int prot, const u_char * packet
 
 }
 
+//############## LLM Generated Code Begins ##############
+/*
+ * This is a helper function to print a one-line summary of a packet.
+ * It safely "peeks" inside the packet data to identify L3 and L4 protocols.
+ */
+void print_packet_list_summary(storage *pkt) {
+    if (pkt == NULL || pkt->packet == NULL || pkt->id == 0) {
+        return; // Don't process uninitialized or empty packet storage
+    }
+
+    // Print basic info: ID, Timestamp, Captured Length
+    printf("%-5d | %-12ld | %-10d | ", pkt->id, pkt->header.ts.tv_sec, pkt->header.caplen);
+
+    const u_char *packet_data = pkt->packet;
+    struct ether_header eth_header;
+	// Use a safe memcpy to avoid alignment issues
+    memcpy(&eth_header, packet_data, sizeof(struct ether_header));
+    
+    u_short l3_protocol = ntohs(eth_header.ether_type);
+    
+    // Print Layer 3 Protocol
+    if (l3_protocol == ETHERTYPE_IP) {
+        printf("%-8s | ", "IPv4");
+        
+        struct ip ip_header;
+        // Safely copy the IP header, which starts after the Ethernet header
+        memcpy(&ip_header, packet_data + sizeof(struct ether_header), sizeof(struct ip));
+        
+        // Peek at Layer 4 protocol and print it
+        switch(ip_header.ip_p) {
+            case IPPROTO_TCP: printf("TCP\n"); break;
+            case IPPROTO_UDP: printf("UDP\n"); break;
+            case IPPROTO_ICMP: printf("ICMP\n"); break;
+            default: printf("Other\n"); break;
+        }
+
+    } else if (l3_protocol == ETHERTYPE_IPV6) {
+        printf("%-8s | ", "IPv6");
+        
+        struct ip6_hdr ip6_header;
+        memcpy(&ip6_header, packet_data + sizeof(struct ether_header), sizeof(struct ip6_hdr));
+
+        switch(ip6_header.ip6_nxt) {
+            case IPPROTO_TCP: printf("TCP\n"); break;
+            case IPPROTO_UDP: printf("UDP\n"); break;
+            case IPPROTO_ICMPV6: printf("ICMPv6\n"); break; // Note: Different proto number for IPv6
+            default: printf("Other\n"); break;
+        }
+
+    } else if (l3_protocol == ETHERTYPE_ARP) {
+        printf("%-8s | ", "ARP");
+        printf("N/A\n"); // ARP does not have a Layer 4
+    } else {
+        printf("%-8s | ", "UNKNOWN");
+        printf("N/A\n");
+    }
+}
+//############## LLM Generated Code Ends ################
+
 
 void inspect_handler(){
 
+//############## LLM Generated Code Begins ##############
+    // Print a summary table of all captured packets before asking for input
+    printf("\n--- Captured Packet Session Summary ---\n");
+    printf("%-5s | %-12s | %-10s | %-8s | %-8s\n", "ID", "Timestamp", "Length", "L3 Proto", "L4 Proto");
+    printf("==============================================================\n");
 
-		printf("please enter packet number: \n");
+    if (captured_packets_length == 0) {
+        printf("No packets were captured in the last session.\n");
+    } else {
+        // Loop through the captured packets array and print the summary for each
+        for (int i = 0; i < captured_packets_length; i++) {
+            print_packet_list_summary(packets_captured[i]);
+        }
+    }
+    printf("==============================================================\n");
+//############## LLM Generated Code Ends ################
+
+
+	while(1){
+
+		printf("\nplease enter packet number to inspect (or 0 to return to main menu): \n");
 		int id;
 		scanf("%d", &id);
+
+		if(id == 0){
+			return;
+		}
 
 		id = id%MAX_PACKETS;
 
 		const u_char * packet = packets_captured[id-1]->packet;
 		
-		if(id == 0){
-			return;
-		}
 
 		id--;
 
@@ -530,6 +609,6 @@ void inspect_handler(){
 
 		printf("===============================================================\n");
 
-
+	}
 
 }

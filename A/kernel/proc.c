@@ -244,11 +244,9 @@ growproc(int n)
     if(sz + n > TRAPFRAME) {
       return -1;
     }
-    // MODIFIED FOR DEMAND PAGING, just increase the heap
-    // if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
-    //   return -1;
-    // }
-    sz = sz+n; // increase the size by the chosen amt pls
+    if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
+      return -1;
+    }
   } else if(n < 0){
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }

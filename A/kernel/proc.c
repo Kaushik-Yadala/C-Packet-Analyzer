@@ -276,6 +276,14 @@ kfork(void)
   }
   np->sz = p->sz;
 
+  // ensuring to propertly initialize the child after forking
+  np->num_proghdrs = p->num_proghdrs;
+  for(int i = 0; i<p->num_proghdrs; i++){
+    np->proghdrs[i] = p->proghdrs[i];
+    np->perms[i] = p->perms[i];
+    np->exe_inode = p->exe_inode;
+  }
+
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
 

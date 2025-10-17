@@ -1,3 +1,4 @@
+// Restore original, uncorrupted header and kernel mapping code
 #include "param.h"
 #include "types.h"
 #include "memlayout.h"
@@ -85,15 +86,6 @@ void kvminithart()
 // Return the address of the PTE in page table pagetable
 // that corresponds to virtual address va.  If alloc!=0,
 // create any required page-table pages.
-//
-// The risc-v Sv39 scheme has three levels of page-table
-// pages. A page-table page contains 512 64-bit PTEs.
-// A 64-bit virtual address is split into five fields:
-//   39..63 -- must be zero.
-//   30..38 -- 9 bits of level-2 index.
-//   21..29 -- 9 bits of level-1 index.
-//   12..20 -- 9 bits of level-0 index.
-//    0..11 -- 12 bits of byte offset within the page.
 pte_t *
 walk(pagetable_t pagetable, uint64 va, int alloc)
 {
@@ -148,23 +140,19 @@ walkaddr(pagetable_t pagetable, uint64 va)
 // allocate a needed page-table page.
 int mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
 {
-  uint64 a, last;
-  pte_t *pte;
-
   if ((va % PGSIZE) != 0)
     panic("mappages: va not aligned");
-
   if ((size % PGSIZE) != 0)
     panic("mappages: size not aligned");
-
   if (size == 0)
     panic("mappages: size");
 
-  a = va;
-  last = va + size - PGSIZE;
+  uint64 a = va;
+  uint64 last = va + size - PGSIZE;
   for (;;)
   {
-    if ((pte = walk(pagetable, a, 1)) == 0)
+    pte_t *pte = walk(pagetable, a, 1);
+    if (pte == 0)
       return -1;
     if (*pte & PTE_V)
       panic("mappages: remap");
@@ -474,30 +462,122 @@ int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 // that was lazily allocated in sys_sbrk().
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
+// ############## LLM Generated Code Begins ##############
+// Demand-paging friendly vmfault(): only allocate for heap/stack assists
+// used by copyin/copyout. Never allocate for exec/text/data here.
 uint64
 vmfault(pagetable_t pagetable, uint64 va, int read)
 {
-  uint64 mem;
   struct proc *p = myproc();
-
   if (va >= p->sz)
     return 0;
   va = PGROUNDDOWN(va);
+
+  if (va >= MAXVA)
+  {
+    printf("[pid %d] KILL invalid-access va=0x%lx\n", p->pid, va);
+    return -1;
+  }
+
   if (ismapped(pagetable, va))
+    return 0;
+
+  // If within any exec/data segment, load it on demand here as well.
+  // This is needed for kernel-side copyin/copyout that reference user
+  // text/rodata/data without causing a user-mode page fault.
+  for (int i = 0; i < p->num_proghdrs; i++)
   {
-    return 0;
+    uint64 start = p->proghdrs[i].vaddr;
+    uint64 end = p->proghdrs[i].vaddr + p->proghdrs[i].memsz;
+    if (va >= start && va < end)
+    {
+      // Load from executable similar to handle_page_fault, without PAGEFAULT log.
+      struct proghdr *ph = &p->proghdrs[i];
+      char *mem = kalloc();
+      if (mem == 0)
+        return 0;
+      memset(mem, 0, PGSIZE);
+
+      uint file_offset = ph->off + (va - ph->vaddr);
+      uint bytes_to_read = 0;
+      if (ph->filesz > (va - ph->vaddr))
+      {
+        bytes_to_read = ph->filesz - (va - ph->vaddr);
+        if (bytes_to_read > PGSIZE)
+          bytes_to_read = PGSIZE;
+      }
+      if (bytes_to_read > 0)
+      {
+        ilock(p->exe_inode);
+        if (readi(p->exe_inode, 0, (uint64)mem, file_offset, bytes_to_read) != bytes_to_read)
+        {
+          iunlock(p->exe_inode);
+          kfree(mem);
+          return 0;
+        }
+        iunlock(p->exe_inode);
+      }
+
+      int perm = PTE_U | PTE_R;
+      if (ph->flags & ELF_PROG_FLAG_WRITE)
+        perm |= PTE_W;
+      if (ph->flags & ELF_PROG_FLAG_EXEC)
+        perm |= PTE_X;
+
+      // Double-check mapping didn't appear in the meantime.
+      pte_t *pte_existing = walk(p->pagetable, va, 0);
+      if (pte_existing && (*pte_existing & PTE_V))
+      {
+        kfree(mem);
+        // Return current PA to satisfy caller.
+        return PTE2PA(*pte_existing);
+      }
+      if (mappages(p->pagetable, va, PGSIZE, (uint64)mem, perm) != 0)
+      {
+        kfree(mem);
+        return 0;
+      }
+      printf("[pid %d] LOADEXEC va=0x%lx\n", p->pid, va);
+      printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, va, p->next_fifo_seq);
+      p->next_fifo_seq++;
+      return (uint64)mem;
+    }
   }
-  mem = (uint64)kalloc();
-  if (mem == 0)
-    return 0;
-  memset((void *)mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W | PTE_U | PTE_R) != 0)
+
+  // Heap page path
+  if (va < p->sz)
   {
-    kfree((void *)mem);
-    return 0;
+    uint64 mem = (uint64)kalloc();
+    if (mem == 0)
+      return 0;
+    memset((void *)mem, 0, PGSIZE);
+    if (mappages(p->pagetable, va, PGSIZE, mem, PTE_U | PTE_R | PTE_W) != 0)
+    {
+      kfree((void *)mem);
+      return 0;
+    }
+    return mem;
   }
-  return mem;
+
+  // Stack: allow within one page below SP
+  uint64 sp = p->trapframe ? p->trapframe->sp : 0;
+  if (sp && va >= PGROUNDDOWN(sp - PGSIZE) && va < PGROUNDDOWN(sp))
+  {
+    uint64 mem = (uint64)kalloc();
+    if (mem == 0)
+      return 0;
+    memset((void *)mem, 0, PGSIZE);
+    if (mappages(p->pagetable, va, PGSIZE, mem, PTE_U | PTE_R | PTE_W) != 0)
+    {
+      kfree((void *)mem);
+      return 0;
+    }
+    return mem;
+  }
+
+  return 0;
 }
+// ############## LLM Generated Code Ends ################
 
 int ismapped(pagetable_t pagetable, uint64 va)
 {
@@ -513,108 +593,80 @@ int ismapped(pagetable_t pagetable, uint64 va)
   return 0;
 }
 
-// DEMAND PAGING
 // ############## LLM Generated Code Begins ##############
-// Handles a page fault in user space.
-// Returns 0 on success, -1 on failure.
-// This is the corrected handle_page_fault function for kernel/vm.c
-
+//  Page fault handler: load exec page or allocate heap/stack; log events.
 int handle_page_fault(uint64 va, uint64 scause)
 {
   struct proc *p = myproc();
   char *mem;
+  char *access_type = (scause == 12) ? "exec" : (scause == 13) ? "read"
+                                                               : "write";
   char *cause_str = "unknown";
   struct proghdr *ph = 0;
-  int i;
-  uint file_offset = 0;
-  uint bytes_to_read = 0;
 
-  // Determine the access type for logging
-  char *access_type;
-  if (scause == 12)
-    access_type = "exec";
-  else if (scause == 13)
-    access_type = "read";
-  else
-    access_type = "write"; // scause == 15
-
-  // Align the faulting address to a page boundary
   va = PGROUNDDOWN(va);
 
-  // int valid_perms = 0;
-
-  // --- Step 1: Check if the memory access is valid using the stored blueprint ---
-
-  // Loop through the saved program headers to see if 'va' falls within a valid segment.
-  for (i = 0; i < p->num_proghdrs; i++)
+  if (va >= MAXVA)
   {
-    if (va >= p->proghdrs[i].vaddr && va < p->proghdrs[i].vaddr + p->proghdrs[i].memsz)
-    {
-      ph = &p->proghdrs[i]; // Found the segment this address belongs to.
-      // valid_perms = p->perms[i];
-      break;
-    }
-  }
-
-  // Determine the cause for logging.
-  if (ph != 0)
-  {
-    cause_str = "exec/data";
-  }
-  else if (va < p->sz)
-  {
-    // If it's not in a program segment but is below the process size, it must be heap.
-    cause_str = "heap";
-  }
-  else
-  {
-    // The access is outside any known valid region.
-    printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=invalid scause=%ld\n", p->pid, va, access_type, scause);
-    printf("[pid %d] KILL invalid-access va=0x%lx access=%s scause=%ld\n", p->pid, va, access_type, scause);
-    return -1; // Failure
-  }
-
-  // If we get here, the access is valid. Log the initial fault.
-  printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=%s scause=%ld\n", p->pid, va, access_type, cause_str, scause);
-
-  // --- Step 2: Allocate a physical page ---
-  mem = kalloc();
-  if (mem == 0)
-  {
-    printf("handle_page_fault: kalloc failed (out of memory)\n");
-    setkilled(p);
+    printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", p->pid, va, access_type);
     return -1;
   }
 
-  // --- Step 3: Fill the page with the correct data ---
-  // Start by zeroing the page. This correctly handles heap and BSS sections.
+  // Already mapped?
+  pte_t *pte_existing = walk(p->pagetable, va, 0);
+  if (pte_existing && (*pte_existing & PTE_V))
+    return 0;
+
+  // Classify
+  for (int i = 0; i < p->num_proghdrs; i++)
+  {
+    if (va >= p->proghdrs[i].vaddr && va < p->proghdrs[i].vaddr + p->proghdrs[i].memsz)
+    {
+      ph = &p->proghdrs[i];
+      break;
+    }
+  }
+  if (ph)
+    cause_str = "exec";
+  else if (va < p->sz)
+    cause_str = "heap";
+  else
+  {
+    uint64 sp = p->trapframe ? p->trapframe->sp : 0;
+    if (sp && va >= PGROUNDDOWN(sp - PGSIZE) && va < PGROUNDDOWN(sp))
+      cause_str = "stack";
+    else
+    {
+      printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=invalid\n", p->pid, va, access_type);
+      printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", p->pid, va, access_type);
+      return -1;
+    }
+  }
+
+  printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=%s\n", p->pid, va, access_type, cause_str);
+
+  mem = kalloc();
+  if (mem == 0)
+  {
+    printf("[pid %d] MEMFULL\n", p->pid);
+    setkilled(p);
+    return -1;
+  }
   memset(mem, 0, PGSIZE);
 
-  // If the fault was for a program segment, load from the executable.
-  if (ph != 0)
+  if (ph)
   {
-    // Calculate the correct offset in the file using the saved program header.
-    // This is the CRITICAL fix for the "Illegal Instruction" bug.
-    file_offset = ph->off + (va - ph->vaddr);
-
-    // Determine how many bytes to read from the file into the page.
+    uint file_offset = ph->off + (va - ph->vaddr);
+    uint bytes_to_read = 0;
     if (ph->filesz > (va - ph->vaddr))
     {
       bytes_to_read = ph->filesz - (va - ph->vaddr);
       if (bytes_to_read > PGSIZE)
-      {
         bytes_to_read = PGSIZE;
-      }
     }
-    else
-    {
-      bytes_to_read = 0; // Happens for BSS, which is zero-filled.
-    }
-
     if (bytes_to_read > 0)
     {
       ilock(p->exe_inode);
-      // Read from the file (at the correct offset) into our new 'mem' buffer.
       if (readi(p->exe_inode, 0, (uint64)mem, file_offset, bytes_to_read) != bytes_to_read)
       {
         iunlock(p->exe_inode);
@@ -624,26 +676,41 @@ int handle_page_fault(uint64 va, uint64 scause)
       }
       iunlock(p->exe_inode);
     }
-    printf("[pid %d] LOADEXEC va=0x%lx scause=%ld\n", p->pid, va, scause);
+    printf("[pid %d] LOADEXEC va=0x%lx\n", p->pid, va);
   }
   else
   {
-    // This must be a new heap page, which is already correctly zero-filled.
-    printf("[pid %d] ALLOC va=0x%lx scause=%ld\n", p->pid, va, scause);
+    printf("[pid %d] ALLOC va=0x%lx\n", p->pid, va);
   }
 
-  // --- Step 4: Map the page in the page table ---
-  if (mappages(p->pagetable, va, PGSIZE, (uint64)mem, PTE_U | PTE_R | PTE_W | PTE_X) != 0)
+  int perm = PTE_U | PTE_R;
+  if (ph)
+  {
+    if (ph->flags & ELF_PROG_FLAG_WRITE)
+      perm |= PTE_W;
+    if (ph->flags & ELF_PROG_FLAG_EXEC)
+      perm |= PTE_X;
+  }
+  else
+  {
+    perm |= PTE_W;
+  }
+
+  pte_existing = walk(p->pagetable, va, 0);
+  if (pte_existing && (*pte_existing & PTE_V))
+  {
+    kfree(mem);
+    return 0;
+  }
+  if (mappages(p->pagetable, va, PGSIZE, (uint64)mem, perm) != 0)
   {
     kfree(mem);
     setkilled(p);
     return -1;
   }
 
-  // --- Step 5: Log the successful allocation ---
-  printf("[pid %d] RESIDENT va=0x%lx seq=%d scause=%ld\n", p->pid, va, p->next_fifo_seq, scause);
+  printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, va, p->next_fifo_seq);
   p->next_fifo_seq++;
-
-  return 0; // Success!
+  return 0;
 }
 // ############## LLM Generated Code Ends ################

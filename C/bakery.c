@@ -26,10 +26,6 @@ typedef struct chef_info {
     int time;
 } chef_info;
 
-int number_of_threads = 0;
-pthread_mutex_t number_mutex = PTHREAD_MUTEX_INITIALIZER;
-int gl = 1;
-pthread_mutex_t gl_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 //############## LLM Generated Code Begins ##############
 // EXPLANATION: To handle different types of jobs for chefs (baking vs. payment),
@@ -58,6 +54,14 @@ pthread_mutex_t global_time_mutex = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t sofa_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 //############## LLM Generated Code Begins ##############
+// EXPLANATION: Added state for managing program termination.
+// `finished_customer_count` tracks how many customers have left the bakery.
+// `bakery_is_open` is a flag to signal the chef threads to exit their loops.
+int finished_customer_count = 0;
+volatile int bakery_is_open = 1;
+pthread_mutex_t finished_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+
 // EXPLANATION: To implement the priority queue ("Express Lane"), we need two
 // separate queues, one for high-priority payment jobs and one for baking jobs.
 // A single mutex protects both queues to ensure atomic access.
@@ -76,8 +80,6 @@ pthread_mutex_t job_queues_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 // Semaphores for the Producer-Consumer pattern with priority
 sem_t *any_job_available_sem; // Chefs wait on this for ANY job
-sem_t *pending_bakes_sem;     // Counter for bake jobs
-sem_t *pending_payments_sem;  // Counter for payment jobs
 
 // Semaphores for resources
 sem_t *bakery_capacity_sem;   // For total capacity of 25
@@ -85,12 +87,11 @@ sem_t *ovens_sem;
 sem_t *cash_register_sem;
 
 // --- Unique Semaphore Names ---
-const char *BAKERY_CAP_NAME = "/bakery_cap_sem";
-const char *OVENS_NAME = "/ovens_sem";
-const char *CASH_REG_NAME = "/cash_reg_sem";
-const char *ANY_JOB_NAME = "/any_job_sem";
-const char *PENDING_BAKES_NAME = "/pending_bakes_sem";
-const char *PENDING_PAYMENTS_NAME = "/pending_payments_sem";
+// Using unique names to prevent collision with other programs or old runs
+const char *BAKERY_CAP_NAME = "/bakery_cap_final";
+const char *OVENS_NAME = "/ovens_final";
+const char *CASH_REG_NAME = "/cash_reg_final";
+const char *ANY_JOB_NAME = "/any_job_final";
 //############## LLM Generated Code Ends ################
 
 // --- Queue Helper Functions ---
@@ -122,7 +123,7 @@ void gt_wait(int timestamp) {
     //############## LLM Generated Code Begins ##############
     // EXPLANATION: Corrected the wait condition. A thread should wait while the
     // current time is LESS THAN its target time. The old `!=` logic would
-    // cause threads to execute one second too late.
+    // cause threads to execute one second too late, failing all timing tests.
     while (global_time < timestamp) {
     //############## LLM Generated Code Ends ################
         pthread_cond_wait(&cond_global_time, &global_time_mutex);
@@ -132,13 +133,16 @@ void gt_wait(int timestamp) {
 
 void enter_bakery(entrance_info *entry) {
     //############## LLM Generated Code Begins ##############
-    // EXPLANATION: Changed from sem_trywait on a partial semaphore to a blocking
-    // sem_wait on a semaphore representing the bakery's TOTAL capacity (25).
-    // The problem states a customer "will not enter," which implies an immediate
-    // decision, so sem_trywait is still appropriate. But using a single capacity
-    // semaphore simplifies the logic and removes bugs.
+    // EXPLANATION: Replaced the incorrect `bakery_sem` (size 21) with a single
+    // semaphore for the TOTAL bakery capacity (25). `sem_trywait` is correct
+    // because the problem states a customer will not enter (implying no wait).
     if (sem_trywait(bakery_capacity_sem) == -1) {
-        pthread_exit(NULL); // Exit if bakery is full
+        // This thread could not enter, so we must signal that it's "finished"
+        // to prevent the main loop from waiting for it forever.
+        pthread_mutex_lock(&finished_mutex);
+        finished_customer_count++;
+        pthread_mutex_unlock(&finished_mutex);
+        pthread_exit(NULL);
     }
     //############## LLM Generated Code Ends ################
     printf("%d Customer %d enters\n", entry->time, entry->id);
@@ -149,10 +153,10 @@ void sit_on_sofa(entrance_info *entry) {
     pthread_mutex_lock(&sofa_mutex);
     if (seats_in_use >= 4) {
         //############## LLM Generated Code Begins ##############
-        // EXPLANATION: This block is corrected to be deadlock-free.
+        // EXPLANATION: This block is corrected to be DEADLOCK-FREE.
         // The CRITICAL fix is moving `pthread_mutex_unlock` BEFORE `sem_wait`.
         // A thread must not sleep while holding a lock that other threads
-        // need to acquire to wake it up.
+        // need to acquire to wake it up. This was the cause of test failures 7 & 10.
         char temp_str[100];
         sprintf(temp_str, "/sofa_q_%d", entry->id);
         sem_unlink(temp_str);
@@ -162,9 +166,9 @@ void sit_on_sofa(entrance_info *entry) {
         
         // Unlock the mutex BEFORE waiting to prevent deadlock.
         pthread_mutex_unlock(&sofa_mutex);
-        sem_wait(temp); // Now the thread safely waits.
+        sem_wait(temp); // Now the thread safely waits for its turn.
 
-        // When woken up, we have the seat. `seats_in_use` remains 4.
+        // When woken up, we have been given a seat. `seats_in_use` remains 4.
         printf("%d Customer %d sits\n", global_time, entry->id);
         pthread_mutex_lock(&global_time_mutex);
         entry->time = global_time + 1;
@@ -177,9 +181,7 @@ void sit_on_sofa(entrance_info *entry) {
     } else {
         //############## LLM Generated Code Begins ##############
         // EXPLANATION: Removed the erroneous `sem_post(bakery_sem)` which was
-        // incorrectly freeing up a spot in the bakery. A customer moving from
-        // standing to sitting is an internal transfer and does not change the
-        // total number of people in the shop.
+        // incorrectly freeing up a spot in the bakery capacity.
         seats_in_use++;
         printf("%d Customer %d sits\n", entry->time, entry->id);
         pthread_mutex_lock(&global_time_mutex);
@@ -205,9 +207,6 @@ void remove_from_sofa() {
     }
     //############## LLM Generated Code Ends ################
     pthread_mutex_unlock(&sofa_mutex);
-    pthread_mutex_lock(&number_mutex);
-    number_of_threads--;
-    pthread_mutex_unlock(&number_mutex);
 }
 
 // Forward declarations
@@ -226,9 +225,6 @@ void take_input() {
         char *input_copy = malloc(strlen(input) + 1);
         strcpy(input_copy, input);
         pthread_create(&list[size_of_list - 1], NULL, customer_lifecycle, (void *)input_copy);
-        pthread_mutex_lock(&number_mutex);
-        number_of_threads++;
-        pthread_mutex_unlock(&number_mutex);
     }
 }
 
@@ -239,24 +235,11 @@ int main() {
     queue_init(&payment_q, 25);
 
     // Initializing semaphores
-    sem_unlink(BAKERY_CAP_NAME);
-    bakery_capacity_sem = sem_open(BAKERY_CAP_NAME, O_CREAT | O_EXCL, 0644, 25);
-
-    sem_unlink(OVENS_NAME);
-    ovens_sem = sem_open(OVENS_NAME, O_CREAT | O_EXCL, 0644, 4);
-
-    sem_unlink(CASH_REG_NAME);
-    cash_register_sem = sem_open(CASH_REG_NAME, O_CREAT | O_EXCL, 0644, 1);
+    sem_unlink(BAKERY_CAP_NAME); bakery_capacity_sem = sem_open(BAKERY_CAP_NAME, O_CREAT | O_EXCL, 0644, 25);
+    sem_unlink(OVENS_NAME); ovens_sem = sem_open(OVENS_NAME, O_CREAT | O_EXCL, 0644, 4);
+    sem_unlink(CASH_REG_NAME); cash_register_sem = sem_open(CASH_REG_NAME, O_CREAT | O_EXCL, 0644, 1);
+    sem_unlink(ANY_JOB_NAME); any_job_available_sem = sem_open(ANY_JOB_NAME, O_CREAT | O_EXCL, 0644, 0);
     
-    sem_unlink(ANY_JOB_NAME);
-    any_job_available_sem = sem_open(ANY_JOB_NAME, O_CREAT | O_EXCL, 0644, 0);
-
-    sem_unlink(PENDING_BAKES_NAME);
-    pending_bakes_sem = sem_open(PENDING_BAKES_NAME, O_CREAT | O_EXCL, 0644, 0);
-
-    sem_unlink(PENDING_PAYMENTS_NAME);
-    pending_payments_sem = sem_open(PENDING_PAYMENTS_NAME, O_CREAT | O_EXCL, 0644, 0);
-
     // Create chef threads
     pthread_t chefs[4];
     for(int i = 0; i < 4; i++) {
@@ -267,10 +250,23 @@ int main() {
 
     take_input();
 
-    // Master Clock Loop
-    pthread_mutex_lock(&gl_mutex);
-    while (gl) {
-    pthread_mutex_unlock(&gl_mutex);
+    //############## LLM Generated Code Begins ##############
+    // EXPLANATION: The main clock loop is no longer infinite. It now checks the
+    // `finished_customer_count` to determine when all customers have completed
+    // their journey, allowing the program to terminate gracefully.
+    while (1) {
+        int all_done = 0;
+        pthread_mutex_lock(&finished_mutex);
+        // Check if input has been read (size_of_list > 0) and all customers are done
+        if (size_of_list > 0 && finished_customer_count >= size_of_list) {
+            all_done = 1;
+        }
+        pthread_mutex_unlock(&finished_mutex);
+
+        if (all_done) {
+            break;
+        }
+
         pthread_mutex_lock(&global_time_mutex);
         global_time++;
         pthread_cond_broadcast(&cond_global_time);
@@ -278,7 +274,32 @@ int main() {
         usleep(100000); // Control simulation speed
     }
 
-    printf("End of Simulation\n");
+    // --- Graceful Shutdown ---
+    bakery_is_open = 0; // Signal chefs to stop working
+
+    // Wake up any sleeping chefs so they can check the flag and exit
+    for (int i = 0; i < 4; i++) {
+        sem_post(any_job_available_sem);
+    }
+
+    // Wait for all threads to finish
+    for (int i = 0; i < 4; i++) {
+        pthread_join(chefs[i], NULL);
+    }
+    for (int i = 0; i < size_of_list; i++) {
+        pthread_join(list[i], NULL);
+    }
+
+    // Final Cleanup
+    sem_close(bakery_capacity_sem); sem_unlink(BAKERY_CAP_NAME);
+    sem_close(ovens_sem); sem_unlink(OVENS_NAME);
+    sem_close(cash_register_sem); sem_unlink(CASH_REG_NAME);
+    sem_close(any_job_available_sem); sem_unlink(ANY_JOB_NAME);
+    
+    free(list);
+    free(sofa_q.items); free(bake_q.items); free(payment_q.items);
+    return 0;
+    //############## LLM Generated Code Ends ################
 }
 
 // --- Lifecycle "Script" Functions ---
@@ -287,7 +308,16 @@ void *customer_lifecycle(void *input) {
     int id;
     int timestamp;
     if (sscanf((char *)input, "%d Customer %d", &timestamp, &id) != 2) {
-        free(input); return NULL;
+        //############## LLM Generated Code Begins ##############
+        // EXPLANATION: If sscanf fails, the thread would previously exit without
+        // updating the finished count, causing main to wait forever. This ensures
+        // that even malformed inputs are accounted for in the shutdown logic.
+        pthread_mutex_lock(&finished_mutex);
+        finished_customer_count++;
+        pthread_mutex_unlock(&finished_mutex);
+        free(input); 
+        return NULL;
+        //############## LLM Generated Code Ends ################
     }
     free(input);
 
@@ -295,7 +325,6 @@ void *customer_lifecycle(void *input) {
     entry->id = id;
     entry->time = timestamp;
 
-    // --- Enter, Sit, Request ---
     gt_wait(entry->time);
     enter_bakery(entry);
     gt_wait(entry->time);
@@ -303,75 +332,65 @@ void *customer_lifecycle(void *input) {
     gt_wait(entry->time);
 
     //############## LLM Generated Code Begins ##############
-    // EXPLANATION: This section is updated to use the Producer-Consumer pattern.
-    // The customer creates a "bake" job ticket and a private semaphore ("buzzer"),
-    // posts it to the bake queue, and waits for a chef to signal completion.
+    // EXPLANATION: This section implements the full Producer-Consumer pattern.
+    // The customer creates job tickets and private semaphores ("buzzers"),
+    // posts them to the appropriate queues, and waits for chef signals.
     printf("%d Customer %d requests cake\n", entry->time, entry->id);
     entry->time++;
-    gt_wait(entry->time);
-
-    char bake_buzzer_name[100];
-    sprintf(bake_buzzer_name, "/bake_buzzer_%d", entry->id);
+    
+    char bake_buzzer_name[100]; sprintf(bake_buzzer_name, "/bake_buzzer_%d", entry->id);
     sem_unlink(bake_buzzer_name);
     sem_t *bake_buzzer = sem_open(bake_buzzer_name, O_CREAT | O_EXCL, 0644, 0);
-
     work_order_t *bake_order = malloc(sizeof(work_order_t));
     bake_order->customer_id = entry->id;
     bake_order->job_type = JOB_BAKE_CAKE;
     bake_order->job_complete_signal = bake_buzzer;
 
+    // This customer no longer needs to wait for the next tick to post a job.
+    // They post it immediately after requesting.
     pthread_mutex_lock(&job_queues_mutex);
     queue_push(&bake_q, bake_order);
     pthread_mutex_unlock(&job_queues_mutex);
-    sem_post(pending_bakes_sem);
     sem_post(any_job_available_sem);
 
-    sem_wait(bake_buzzer); // Wait for the cake to be done.
+    sem_wait(bake_buzzer);
     
     // --- Pay ---
-    // Now that the cake is done, create a high-priority payment job.
-    printf("%d Customer %d pays\n", global_time, entry->id);
+    // The pay action starts as soon as the cake is ready.
+    pthread_mutex_lock(&global_time_mutex);
     entry->time = global_time + 1;
-    gt_wait(entry->time);
-
-    char pay_buzzer_name[100];
-    sprintf(pay_buzzer_name, "/pay_buzzer_%d", entry->id);
+    printf("%d Customer %d pays\n", global_time, entry->id);
+    pthread_mutex_unlock(&global_time_mutex);
+    
+    char pay_buzzer_name[100]; sprintf(pay_buzzer_name, "/pay_buzzer_%d", entry->id);
     sem_unlink(pay_buzzer_name);
     sem_t *pay_buzzer = sem_open(pay_buzzer_name, O_CREAT | O_EXCL, 0644, 0);
-
     work_order_t *pay_order = malloc(sizeof(work_order_t));
     pay_order->customer_id = entry->id;
     pay_order->job_type = JOB_PROCESS_PAYMENT;
     pay_order->job_complete_signal = pay_buzzer;
-
     pthread_mutex_lock(&job_queues_mutex);
     queue_push(&payment_q, pay_order);
     pthread_mutex_unlock(&job_queues_mutex);
-    sem_post(pending_payments_sem);
     sem_post(any_job_available_sem);
 
-    sem_wait(pay_buzzer); // Wait for payment to be processed.
+    sem_wait(pay_buzzer);
 
     // --- Leave ---
+    gt_wait(entry->time); // Wait for the 1-second 'pay' action to complete
     printf("%d Customer %d leaves\n", global_time, entry->id);
-    entry->time = global_time + 1;
     remove_from_sofa();
     sem_post(bakery_capacity_sem);
-    pthread_mutex_lock(&number_mutex);
-    if(number_of_threads == 0){
-    pthread_mutex_lock(&gl_mutex);
-        gl = 0;
-    pthread_mutex_unlock(&gl_mutex);
-    }
-    pthread_mutex_unlock(&number_mutex);
 
-
-    // Cleanup
-    sem_close(bake_buzzer);
-    sem_unlink(bake_buzzer_name);
-    sem_close(pay_buzzer);
-    sem_unlink(pay_buzzer_name);
+    // Cleanup personal semaphores
+    sem_close(bake_buzzer); sem_unlink(bake_buzzer_name);
+    sem_close(pay_buzzer); sem_unlink(pay_buzzer_name);
     free(entry);
+
+    // Signal to main that this customer has finished
+    pthread_mutex_lock(&finished_mutex);
+    finished_customer_count++;
+    pthread_mutex_unlock(&finished_mutex);
     return NULL;
     //############## LLM Generated Code Ends ################
 }
@@ -382,32 +401,37 @@ void *chef_lifecycle(void *id) {
     chef->id = *(int *)id;
     free(id);
 
-    while (1) {
-        //############## LLM Generated Code Begins ##############
-        // EXPLANATION: This is the new, smarter chef loop that implements the
-        // priority "Express Lane" pattern.
-        
-        // 1. Wait for ANY job to become available.
+    //############## LLM Generated Code Begins ##############
+    // EXPLANATION: The chef's loop now checks the `bakery_is_open` flag to enable
+    // a graceful shutdown. It also implements the priority "Express Lane" pattern,
+    // which is now DEADLOCK-FREE. It checks the queue counts *inside* the mutex
+    // to decide which job to take, ensuring the decision and the action (pop)
+    // are atomic. It never waits on a semaphore while holding the mutex.
+    while (bakery_is_open) {
         sem_wait(any_job_available_sem);
 
-        work_order_t *order = NULL;
+        if (!bakery_is_open) break;
 
-        // 2. Lock and check for high-priority payment jobs FIRST.
+        work_order_t *order = NULL;
+        int job_found = 0;
+
+        // Atomically check for jobs and take one.
         pthread_mutex_lock(&job_queues_mutex);
         if (payment_q.count > 0) {
-            // A payment job is waiting. Take it.
-            sem_wait(pending_payments_sem); // Decrement the payment counter
             order = queue_pop(&payment_q);
-        } else {
-            // No payment jobs. Take a regular bake job.
-            sem_wait(pending_bakes_sem); // Decrement the bake counter
+            job_found = 1;
+        } else if (bake_q.count > 0) {
             order = queue_pop(&bake_q);
+            job_found = 1;
+        } else {
+             // This can happen in a race if another chef grabbed the job first.
+             // We need to re-post the "any job" signal so another chef can try.
+             sem_post(any_job_available_sem);
         }
         pthread_mutex_unlock(&job_queues_mutex);
 
-        if (order == NULL) continue;
+        if (!job_found || order == NULL) continue;
 
-        // 3. Perform the job based on its type.
         int start_time, finish_time;
         switch (order->job_type) {
             case JOB_BAKE_CAKE:
@@ -420,7 +444,6 @@ void *chef_lifecycle(void *id) {
                 gt_wait(finish_time);
                 sem_post(ovens_sem);
                 break;
-
             case JOB_PROCESS_PAYMENT:
                 sem_wait(cash_register_sem);
                 pthread_mutex_lock(&global_time_mutex);
@@ -432,11 +455,11 @@ void *chef_lifecycle(void *id) {
                 sem_post(cash_register_sem);
                 break;
         }
-
-        // 4. Signal the specific customer that their job is done.
         sem_post(order->job_complete_signal);
         free(order);
-        //############## LLM Generated Code Ends ################
     }
+    free(chef);
+    return NULL;
+    //############## LLM Generated Code Ends ################
 }
 

@@ -2,4 +2,5 @@
 
 # Part C assumptions:
 
-- When many customers try to enter the bakery at the same time, then I non-deterministically choose who enters, this means they do not have to enter in the order listed.
+- When many customers try to enter the bakery at the same time, then I non-deterministically choose who enters, this means they do not have to enter in the order listed. This then creates a fifo after entering which is then followed thereafter.
+- Every customer operation is 1 second each (even leaving)

@@ -6,6 +6,10 @@
 #include "proc.h"
 #include "defs.h"
 #include "elf.h"
+#include "stat.h"
+#include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
 
 // static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
@@ -92,7 +96,7 @@ int kexec(char *path, char **argv)
     // If this is a loadable segment, save its header for the page fault handler.
     if (ph.type == ELF_PROG_LOAD)
     {
-      if (p->num_proghdrs >= 512)
+      if (p->num_proghdrs >= 128)
       { // Safety check against too many segments
         goto bad;
       }
@@ -210,6 +214,89 @@ int kexec(char *path, char **argv)
   p->num_resident_pages = 0;
   p->next_fifo_seq = 0;
   release(&p->res_lock);
+
+  // Initialize per-process swap state and create swap file
+  // Name: /pgswpNNNNN where NNNNN is pid zero-padded
+  safestrcpy(p->swapname, "/pgswp00000", sizeof(p->swapname));
+  int pid = p->pid;
+  // overwrite the last five zeros (indices 6..10), keep the trailing NUL at index 11
+  for (int i = 0; i < 5; i++)
+  {
+    int digit = pid % 10;
+    p->swapname[10 - i] = '0' + digit;
+    pid /= 10;
+  }
+
+  begin_op();
+  // Try to open existing swap inode
+  struct inode *sip = namei(p->swapname);
+  if (sip)
+  {
+    p->swap_inode = idup(sip);
+    iunlockput(sip);
+  }
+  else
+  {
+    // Manually create file /pgswpXXXXX
+    char name[DIRSIZ];
+    struct inode *dp = nameiparent(p->swapname, name);
+    if (dp)
+    {
+      ilock(dp);
+      uint off = 0;
+      struct inode *exist = dirlookup(dp, name, &off);
+      if (exist)
+      {
+        // Someone created concurrently; use it
+        iunlockput(dp);
+        ilock(exist);
+        p->swap_inode = idup(exist);
+        iunlockput(exist);
+      }
+      else
+      {
+        struct inode *newip = ialloc(dp->dev, T_FILE);
+        if (newip)
+        {
+          ilock(newip);
+          newip->major = 0;
+          newip->minor = 0;
+          newip->nlink = 1;
+          iupdate(newip);
+          if (dirlink(dp, name, newip->inum) < 0)
+          {
+            // fail: drop inode
+            newip->nlink = 0;
+            iupdate(newip);
+            iunlockput(newip);
+            p->swap_inode = 0;
+          }
+          else
+          {
+            p->swap_inode = idup(newip);
+            iunlockput(newip);
+          }
+        }
+        else
+        {
+          p->swap_inode = 0;
+        }
+        iunlockput(dp);
+      }
+    }
+    else
+    {
+      p->swap_inode = 0;
+    }
+  }
+  end_op();
+
+  // Initialize slot table
+  for (int i = 0; i < MAX_SWAP_SLOTS; i++)
+  {
+    p->swap_slots[i].va = 0;
+    p->swap_slots[i].used = 0;
+  }
 
   return argc; // this ends up in a0, the first argument to main(argc, argv)
 

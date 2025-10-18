@@ -5,6 +5,9 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
 
 struct cpu cpus[NCPU];
 
@@ -153,6 +156,16 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  // Initialize swap state
+  p->swap_inode = 0;
+  p->swapname[0] = 0;
+  for (int i = 0; i < MAX_SWAP_SLOTS; i++)
+  {
+    p->swap_slots[i].va = 0;
+    p->swap_slots[i].used = 0;
+    p->swap_slots[i].flags = 0;
+  }
+
   return p;
 }
 
@@ -162,6 +175,7 @@ found:
 static void
 freeproc(struct proc *p)
 {
+  // Do not perform filesystem operations here; p->lock is held.
   if (p->trapframe)
     kfree((void *)p->trapframe);
   p->trapframe = 0;
@@ -377,6 +391,50 @@ void kexit(int status)
   iput(p->cwd);
   end_op();
   p->cwd = 0;
+
+  // Unlink this process's swap file before taking any process locks
+  if (p->swapname[0])
+  {
+    begin_op();
+    char fname[DIRSIZ];
+    struct inode *dp = nameiparent(p->swapname, fname);
+    if (dp)
+    {
+      ilock(dp);
+      uint off = 0;
+      struct inode *ip = dirlookup(dp, fname, &off);
+      if (ip)
+      {
+        ilock(ip);
+        // Count and free slot metadata for logging
+        int freed = 0;
+        for (int i = 0; i < MAX_SWAP_SLOTS; i++)
+        {
+          if (p->swap_slots[i].used)
+          {
+            freed++;
+            p->swap_slots[i].used = 0;
+            p->swap_slots[i].va = 0;
+            p->swap_slots[i].flags = 0;
+          }
+        }
+        printf("[pid %d] SWAPCLEANUP freed_slots=%d\n", p->pid, freed);
+        // Clear the directory entry
+        struct dirent de;
+        memset(&de, 0, sizeof(de));
+        writei(dp, 0, (uint64)&de, off, sizeof(de));
+        // Drop link, truncate contents
+        ip->nlink--;
+        iupdate(ip);
+        itrunc(ip);
+        iunlockput(ip);
+      }
+      iunlockput(dp);
+    }
+    end_op();
+    p->swap_inode = 0;
+    p->swapname[0] = 0;
+  }
 
   acquire(&wait_lock);
 

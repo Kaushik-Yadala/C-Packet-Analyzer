@@ -486,19 +486,30 @@ resident_add(struct proc *p, uint64 va)
       return;
     }
   }
+  uint64 seq = p->next_fifo_seq++;
+  int slot;
   if (p->num_resident_pages < MAX_RESIDENT_PAGES)
   {
-    p->resident_pages[p->num_resident_pages].va = va;
-    p->resident_pages[p->num_resident_pages].fifo_seq = p->next_fifo_seq;
-    p->num_resident_pages++;
-    printf("[pid %d] RESIDENT va=0x%lx seq=%llu\n", p->pid, va, (unsigned long long)p->next_fifo_seq);
-    p->next_fifo_seq++;
+    slot = p->num_resident_pages++;
   }
   else
   {
-    // At capacity; replacement will be implemented in a later step.
-    // For now, skip tracking to respect capacity without emitting extra logs.
+    // replace the newest tracked entry so we keep representing older pages
+    int newest_idx = 0;
+    uint64 newest_seq = p->resident_pages[0].fifo_seq;
+    for (int i = 1; i < p->num_resident_pages; i++)
+    {
+      if (!seq_less(p->resident_pages[i].fifo_seq, newest_seq))
+      {
+        newest_idx = i;
+        newest_seq = p->resident_pages[i].fifo_seq;
+      }
+    }
+    slot = newest_idx;
   }
+  p->resident_pages[slot].va = va;
+  p->resident_pages[slot].fifo_seq = seq;
+  printf("[pid %d] RESIDENT va=0x%lx seq=%llu\n", p->pid, va, (unsigned long long)seq);
   release(&p->res_lock);
 }
 
@@ -525,50 +536,103 @@ resident_add(struct proc *p, uint64 va)
 static int
 resident_evict_one(struct proc *p)
 {
-  acquire(&p->res_lock);
-  if (p->num_resident_pages <= 0)
+  for (;;)
   {
-    release(&p->res_lock);
-    return -1;
-  }
-  // Find minimal sequence number (oldest) among clean (non-writable) pages only
-  int min_idx = -1;
-  uint64 min_seq = 0; // init unused
-  for (int i = 0; i < p->num_resident_pages; i++)
-  {
-    uint64 va_try = p->resident_pages[i].va;
-    pte_t *pte = walk(p->pagetable, va_try, 0);
-    if (pte == 0 || (*pte & PTE_V) == 0)
-      continue;
-    int writable = ((*pte & PTE_W) != 0);
-    if (writable)
-      continue; // skip dirty/writable pages (no swap implemented)
-    if (min_idx < 0 || seq_less(p->resident_pages[i].fifo_seq, min_seq))
+    acquire(&p->res_lock);
+    if (p->num_resident_pages <= 0)
     {
-      min_idx = i;
-      min_seq = p->resident_pages[i].fifo_seq;
+      release(&p->res_lock);
+      return -1;
     }
-  }
-  if (min_idx < 0)
-  {
-    // No clean page to evict
+
+    int victim_idx = 0;
+    uint64 victim_seq = p->resident_pages[0].fifo_seq;
+    for (int i = 1; i < p->num_resident_pages; i++)
+    {
+      if (seq_less(p->resident_pages[i].fifo_seq, victim_seq))
+      {
+        victim_idx = i;
+        victim_seq = p->resident_pages[i].fifo_seq;
+      }
+    }
+
+    uint64 va = p->resident_pages[victim_idx].va;
+    uint64 seq = p->resident_pages[victim_idx].fifo_seq;
+    // remove from resident set
+    p->resident_pages[victim_idx] = p->resident_pages[p->num_resident_pages - 1];
+    p->num_resident_pages--;
     release(&p->res_lock);
-    return -1;
+
+    pte_t *pte = walk(p->pagetable, va, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0)
+    {
+      // mapping already gone; try next candidate
+      continue;
+    }
+
+    printf("[pid %d] VICTIM va=0x%lx seq=%llu algo=FIFO\n", p->pid, va, (unsigned long long)seq);
+
+  int dirty = ((*pte & PTE_W) != 0);
+
+    if (!dirty)
+    {
+      printf("[pid %d] EVICT  va=0x%lx state=clean\n", p->pid, va);
+      printf("[pid %d] DISCARD va=0x%lx\n", p->pid, va);
+      uvmunmap(p->pagetable, va, 1, 1);
+      return 0;
+    }
+
+    if (p->swap_inode == 0)
+    {
+      printf("[pid %d] EVICT  va=0x%lx state=dirty\n", p->pid, va);
+      printf("[pid %d] SWAPFULL\n", p->pid);
+      printf("[pid %d] KILL swap-exhausted\n", p->pid);
+      setkilled(p);
+      return -1;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < MAX_SWAP_SLOTS; i++)
+    {
+      if (!p->swap_slots[i].used)
+      {
+        slot = i;
+        break;
+      }
+    }
+    printf("[pid %d] EVICT  va=0x%lx state=dirty\n", p->pid, va);
+    if (slot < 0)
+    {
+      printf("[pid %d] SWAPFULL\n", p->pid);
+      printf("[pid %d] KILL swap-exhausted\n", p->pid);
+      setkilled(p);
+      return -1;
+    }
+
+    uint64 pa = PTE2PA(*pte);
+
+    begin_op();
+    ilock(p->swap_inode);
+    if (writei(p->swap_inode, 0, pa, slot * PGSIZE, PGSIZE) != PGSIZE)
+    {
+      iunlock(p->swap_inode);
+      end_op();
+      printf("[pid %d] SWAPFULL\n", p->pid);
+      printf("[pid %d] KILL swap-exhausted\n", p->pid);
+      setkilled(p);
+      return -1;
+    }
+    iunlock(p->swap_inode);
+    end_op();
+
+    p->swap_slots[slot].va = va;
+    p->swap_slots[slot].used = 1;
+    p->swap_slots[slot].flags = PTE_FLAGS(*pte);
+
+    printf("[pid %d] SWAPOUT va=0x%lx slot=%d\n", p->pid, va, slot);
+    uvmunmap(p->pagetable, va, 1, 1);
+    return 0;
   }
-  uint64 va = p->resident_pages[min_idx].va;
-  uint64 seq = p->resident_pages[min_idx].fifo_seq;
-  // Remove from resident set by swapping with last
-  p->resident_pages[min_idx] = p->resident_pages[p->num_resident_pages - 1];
-  p->num_resident_pages--;
-  release(&p->res_lock);
-
-  // Log victim and eviction (discard only)
-  printf("[pid %d] VICTIM va=0x%lx seq=%llu\n", p->pid, va, (unsigned long long)seq);
-  printf("[pid %d] EVICT va=0x%lx status=discard page=clean\n", p->pid, va);
-
-  // Unmap and free the physical page
-  uvmunmap(p->pagetable, va, 1, 1);
-  return 0;
 }
 
 // Try kalloc; if it fails, trigger FIFO eviction within this process
@@ -609,6 +673,44 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
 
   if (ismapped(pagetable, va))
     return 0;
+
+  // If this VA is swapped out, load it back first
+  for (int s = 0; s < MAX_SWAP_SLOTS; s++)
+  {
+    if (p->swap_slots[s].used && p->swap_slots[s].va == va)
+    {
+      char *mem2 = kalloc_with_replacement(p);
+      if (mem2 == 0)
+        return 0;
+      memset((void *)mem2, 0, PGSIZE);
+      ilock(p->swap_inode);
+      if (readi(p->swap_inode, 0, (uint64)mem2, s * PGSIZE, PGSIZE) != PGSIZE)
+      {
+        iunlock(p->swap_inode);
+        kfree(mem2);
+        return 0;
+      }
+      iunlock(p->swap_inode);
+      int perm2 = (p->swap_slots[s].flags & (PTE_R | PTE_W | PTE_X)) | PTE_U;
+      // Double-check mapping didn't appear in the meantime
+      pte_t *pte_existing2 = walk(p->pagetable, va, 0);
+      if (pte_existing2 && (*pte_existing2 & PTE_V))
+      {
+        kfree(mem2);
+        return PTE2PA(*pte_existing2);
+      }
+      if (mappages(p->pagetable, va, PGSIZE, (uint64)mem2, perm2) != 0)
+      {
+        kfree(mem2);
+        return 0;
+      }
+      printf("[pid %d] SWAPIN va=0x%lx slot=%d\n", p->pid, va, s);
+      p->swap_slots[s].used = 0;
+      p->swap_slots[s].va = 0;
+      resident_add(p, va);
+      return (uint64)mem2;
+    }
+  }
 
   // If within any exec/data segment, load it on demand here as well.
   // This is needed for kernel-side copyin/copyout that reference user
@@ -674,6 +776,36 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
   // Heap page path
   if (va < p->sz)
   {
+    // Before allocating, check if this VA is swapped out
+    for (int s = 0; s < MAX_SWAP_SLOTS; s++)
+    {
+      if (p->swap_slots[s].used && p->swap_slots[s].va == va)
+      {
+        char *mem2 = kalloc_with_replacement(p);
+        if (mem2 == 0)
+          return 0;
+        memset((void *)mem2, 0, PGSIZE);
+        ilock(p->swap_inode);
+        if (readi(p->swap_inode, 0, (uint64)mem2, s * PGSIZE, PGSIZE) != PGSIZE)
+        {
+          iunlock(p->swap_inode);
+          kfree(mem2);
+          return 0;
+        }
+        iunlock(p->swap_inode);
+        int perm = (p->swap_slots[s].flags & (PTE_R | PTE_W | PTE_X)) | PTE_U;
+        if (mappages(p->pagetable, va, PGSIZE, (uint64)mem2, perm) != 0)
+        {
+          kfree(mem2);
+          return 0;
+        }
+        printf("[pid %d] SWAPIN va=0x%lx slot=%d\n", p->pid, va, s);
+        p->swap_slots[s].used = 0;
+        p->swap_slots[s].va = 0;
+        resident_add(p, va);
+        return (uint64)mem2;
+      }
+    }
     uint64 mem = (uint64)kalloc_with_replacement(p);
     if (mem == 0)
       return 0;
@@ -691,6 +823,36 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
   uint64 sp = p->trapframe ? p->trapframe->sp : 0;
   if (sp && va >= PGROUNDDOWN(sp - PGSIZE) && va < PGROUNDDOWN(sp))
   {
+    // Check swap first
+    for (int s = 0; s < MAX_SWAP_SLOTS; s++)
+    {
+      if (p->swap_slots[s].used && p->swap_slots[s].va == va)
+      {
+        char *mem2 = kalloc_with_replacement(p);
+        if (mem2 == 0)
+          return 0;
+        memset((void *)mem2, 0, PGSIZE);
+        ilock(p->swap_inode);
+        if (readi(p->swap_inode, 0, (uint64)mem2, s * PGSIZE, PGSIZE) != PGSIZE)
+        {
+          iunlock(p->swap_inode);
+          kfree(mem2);
+          return 0;
+        }
+        iunlock(p->swap_inode);
+        int perm = (p->swap_slots[s].flags & (PTE_R | PTE_W | PTE_X)) | PTE_U;
+        if (mappages(p->pagetable, va, PGSIZE, (uint64)mem2, perm) != 0)
+        {
+          kfree(mem2);
+          return 0;
+        }
+        printf("[pid %d] SWAPIN va=0x%lx slot=%d\n", p->pid, va, s);
+        p->swap_slots[s].used = 0;
+        p->swap_slots[s].va = 0;
+        resident_add(p, va);
+        return (uint64)mem2;
+      }
+    }
     uint64 mem = (uint64)kalloc_with_replacement(p);
     if (mem == 0)
       return 0;
@@ -731,6 +893,7 @@ int handle_page_fault(uint64 va, uint64 scause)
   char *access_type = (scause == 12) ? "exec" : (scause == 13) ? "read"
                                                                : "write";
   char *cause_str = "unknown";
+  int swap_slot = -1;
   struct proghdr *ph = 0;
 
   va = PGROUNDDOWN(va);
@@ -746,7 +909,18 @@ int handle_page_fault(uint64 va, uint64 scause)
   if (pte_existing && (*pte_existing & PTE_V))
     return 0;
 
-  // Classify
+  // First check if this VA is swapped out; if so, cause is swap
+  for (int s = 0; s < MAX_SWAP_SLOTS; s++)
+  {
+    if (p->swap_slots[s].used && p->swap_slots[s].va == va)
+    {
+      swap_slot = s;
+      cause_str = "swap";
+      break;
+    }
+  }
+
+  // If not in swap, classify by segment/heap/stack
   for (int i = 0; i < p->num_proghdrs; i++)
   {
     if (va >= p->proghdrs[i].vaddr && va < p->proghdrs[i].vaddr + p->proghdrs[i].memsz)
@@ -755,24 +929,65 @@ int handle_page_fault(uint64 va, uint64 scause)
       break;
     }
   }
-  if (ph)
-    cause_str = "exec";
-  else if (va < p->sz)
-    cause_str = "heap";
-  else
+  if (swap_slot < 0)
   {
-    uint64 sp = p->trapframe ? p->trapframe->sp : 0;
-    if (sp && va >= PGROUNDDOWN(sp - PGSIZE) && va < PGROUNDDOWN(sp))
-      cause_str = "stack";
+    if (ph)
+      cause_str = "exec";
+    else if (va < p->sz)
+      cause_str = "heap";
     else
     {
-      printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=invalid\n", p->pid, va, access_type);
-      printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", p->pid, va, access_type);
-      return -1;
+      uint64 sp = p->trapframe ? p->trapframe->sp : 0;
+      if (sp && va >= PGROUNDDOWN(sp - PGSIZE) && va < PGROUNDDOWN(sp))
+        cause_str = "stack";
+      else
+      {
+        // Invalid access: do not emit PAGEFAULT; just kill per spec
+        printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", p->pid, va, access_type);
+        return -1;
+      }
     }
   }
 
   printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=%s\n", p->pid, va, access_type, cause_str);
+  // If cause is swap, perform SWAPIN now
+  if (swap_slot >= 0)
+  {
+    char *mem2 = kalloc_with_replacement(p);
+    if (mem2 == 0)
+    {
+      setkilled(p);
+      return -1;
+    }
+    memset(mem2, 0, PGSIZE);
+    ilock(p->swap_inode);
+    if (readi(p->swap_inode, 0, (uint64)mem2, swap_slot * PGSIZE, PGSIZE) != PGSIZE)
+    {
+      iunlock(p->swap_inode);
+      kfree(mem2);
+      setkilled(p);
+      return -1;
+    }
+    iunlock(p->swap_inode);
+    int perm2 = (p->swap_slots[swap_slot].flags & (PTE_R | PTE_W | PTE_X)) | PTE_U;
+    pte_t *pte_existing2 = walk(p->pagetable, va, 0);
+    if (pte_existing2 && (*pte_existing2 & PTE_V))
+    {
+      kfree(mem2);
+      return 0;
+    }
+    if (mappages(p->pagetable, va, PGSIZE, (uint64)mem2, perm2) != 0)
+    {
+      kfree(mem2);
+      setkilled(p);
+      return -1;
+    }
+    printf("[pid %d] SWAPIN va=0x%lx slot=%d\n", p->pid, va, swap_slot);
+    p->swap_slots[swap_slot].used = 0;
+    p->swap_slots[swap_slot].va = 0;
+    resident_add(p, va);
+    return 0;
+  }
 
   mem = kalloc_with_replacement(p);
   if (mem == 0)

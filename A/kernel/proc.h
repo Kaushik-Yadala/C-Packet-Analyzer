@@ -99,6 +99,17 @@ struct resident_page
   uint64 fifo_seq; // sequence number for FIFO
 };
 
+// Per-process swap slot metadata
+#ifndef MAX_SWAP_SLOTS
+#define MAX_SWAP_SLOTS 1024
+#endif
+struct swap_slot
+{
+  uint64 va; // virtual address associated with this slot, 0 if free
+  int used;  // 0 free, 1 used
+  int flags; // saved PTE flags to restore on SWAPIN
+};
+
 // Per-process state
 struct proc
 {
@@ -131,18 +142,25 @@ struct proc
   uint64 next_fifo_seq; // Per-process FIFO sequence counter (monotonic, wraps on overflow)
   // ############## LLM Generated Code Ends ################
   //
-  struct proghdr proghdrs[512]; // An array to hold the program's segments.
+  struct proghdr proghdrs[128]; // Store up to 128 program segments
   int num_proghdrs;             // The number of valid segments stored in the array.
 
-  int perms[512];
+  int perms[128];
 
 // additions for PAGE REPLACEMENT FIFO
 // ############## LLM Generated Code Begins ##############
 #ifndef MAX_RESIDENT_PAGES
-#define MAX_RESIDENT_PAGES 512
+#define MAX_RESIDENT_PAGES 128
 #endif
   struct resident_page resident_pages[MAX_RESIDENT_PAGES]; // resident set
   int num_resident_pages;
   struct spinlock res_lock; // protects resident_pages, num_resident_pages, next_fifo_seq
+  // ############## LLM Generated Code Ends ################
+
+  // ############## LLM Generated Code Begins ##############
+  // Swapping state (per-process file-backed swap area)
+  struct inode *swap_inode;                 // inode for this process's swap file
+  char swapname[32];                        // name like "/pgswp00023"
+  struct swap_slot swap_slots[MAX_SWAP_SLOTS]; // slot table
   // ############## LLM Generated Code Ends ################
 };

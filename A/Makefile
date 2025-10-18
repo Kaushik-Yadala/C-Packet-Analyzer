@@ -144,6 +144,7 @@ UPROGS=\
 	$U/_dorphan\
 	$U/_swapstress\
 	$U/_swapslam\
+	$U/_memstat\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)

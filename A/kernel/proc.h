@@ -159,8 +159,8 @@ struct proc
 
   // ############## LLM Generated Code Begins ##############
   // Swapping state (per-process file-backed swap area)
-  struct inode *swap_inode;                 // inode for this process's swap file
-  char swapname[32];                        // name like "/pgswp00023"
+  struct inode *swap_inode;                    // inode for this process's swap file
+  char swapname[32];                           // name like "/pgswp00023"
   struct swap_slot swap_slots[MAX_SWAP_SLOTS]; // slot table
   // ############## LLM Generated Code Ends ################
 };

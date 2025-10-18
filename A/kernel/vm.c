@@ -572,7 +572,7 @@ resident_evict_one(struct proc *p)
 
     printf("[pid %d] VICTIM va=0x%lx seq=%llu algo=FIFO\n", p->pid, va, (unsigned long long)seq);
 
-  int dirty = ((*pte & PTE_W) != 0);
+    int dirty = ((*pte & PTE_W) != 0);
 
     if (!dirty)
     {

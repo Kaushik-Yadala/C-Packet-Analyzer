@@ -463,6 +463,134 @@ int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
 // ############## LLM Generated Code Begins ##############
+// Resident set helpers (guarded by p->res_lock)
+static inline int
+seq_less(uint64 a, uint64 b)
+{
+  // Wraparound-safe comparison using signed 64-bit math
+  return (long)(a - b) < 0;
+}
+
+static void
+resident_add(struct proc *p, uint64 va)
+{
+  va = PGROUNDDOWN(va);
+  acquire(&p->res_lock);
+  // de-duplicate
+  for (int i = 0; i < p->num_resident_pages; i++)
+  {
+    if (p->resident_pages[i].va == va)
+    {
+      // Already tracked; do not bump sequence
+      release(&p->res_lock);
+      return;
+    }
+  }
+  if (p->num_resident_pages < MAX_RESIDENT_PAGES)
+  {
+    p->resident_pages[p->num_resident_pages].va = va;
+    p->resident_pages[p->num_resident_pages].fifo_seq = p->next_fifo_seq;
+    p->num_resident_pages++;
+    printf("[pid %d] RESIDENT va=0x%lx seq=%llu\n", p->pid, va, (unsigned long long)p->next_fifo_seq);
+    p->next_fifo_seq++;
+  }
+  else
+  {
+    // At capacity; replacement will be implemented in a later step.
+    // For now, skip tracking to respect capacity without emitting extra logs.
+  }
+  release(&p->res_lock);
+}
+
+// static void
+// resident_remove(struct proc *p, uint64 va)
+// {
+//   va = PGROUNDDOWN(va);
+//   acquire(&p->res_lock);
+//   for (int i = 0; i < p->num_resident_pages; i++)
+//   {
+//     if (p->resident_pages[i].va == va)
+//     {
+//       // swap with last and shrink
+//       p->resident_pages[i] = p->resident_pages[p->num_resident_pages - 1];
+//       p->num_resident_pages--;
+//       break;
+//     }
+//   }
+//   release(&p->res_lock);
+// }
+
+// Evict the FIFO-oldest page from this process's resident set.
+// Returns 0 on success, -1 if no resident pages to evict.
+static int
+resident_evict_one(struct proc *p)
+{
+  acquire(&p->res_lock);
+  if (p->num_resident_pages <= 0)
+  {
+    release(&p->res_lock);
+    return -1;
+  }
+  // Find minimal sequence number (oldest) among clean (non-writable) pages only
+  int min_idx = -1;
+  uint64 min_seq = 0; // init unused
+  for (int i = 0; i < p->num_resident_pages; i++)
+  {
+    uint64 va_try = p->resident_pages[i].va;
+    pte_t *pte = walk(p->pagetable, va_try, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0)
+      continue;
+    int writable = ((*pte & PTE_W) != 0);
+    if (writable)
+      continue; // skip dirty/writable pages (no swap implemented)
+    if (min_idx < 0 || seq_less(p->resident_pages[i].fifo_seq, min_seq))
+    {
+      min_idx = i;
+      min_seq = p->resident_pages[i].fifo_seq;
+    }
+  }
+  if (min_idx < 0)
+  {
+    // No clean page to evict
+    release(&p->res_lock);
+    return -1;
+  }
+  uint64 va = p->resident_pages[min_idx].va;
+  uint64 seq = p->resident_pages[min_idx].fifo_seq;
+  // Remove from resident set by swapping with last
+  p->resident_pages[min_idx] = p->resident_pages[p->num_resident_pages - 1];
+  p->num_resident_pages--;
+  release(&p->res_lock);
+
+  // Log victim and eviction (discard only)
+  printf("[pid %d] VICTIM va=0x%lx seq=%llu\n", p->pid, va, (unsigned long long)seq);
+  printf("[pid %d] EVICT va=0x%lx status=discard page=clean\n", p->pid, va);
+
+  // Unmap and free the physical page
+  uvmunmap(p->pagetable, va, 1, 1);
+  return 0;
+}
+
+// Try kalloc; if it fails, trigger FIFO eviction within this process
+// until allocation succeeds or no more pages can be evicted.
+// Logs MEMFULL once when replacement starts.
+static char *
+kalloc_with_replacement(struct proc *p)
+{
+  char *mem = kalloc();
+  if (mem)
+    return mem;
+  printf("[pid %d] MEMFULL\n", p->pid);
+  while (mem == 0)
+  {
+    if (resident_evict_one(p) < 0)
+      break;
+    mem = kalloc();
+  }
+  return mem;
+}
+// ############## LLM Generated Code Ends ################
+// ############## LLM Generated Code Begins ##############
 // Demand-paging friendly vmfault(): only allocate for heap/stack assists
 // used by copyin/copyout. Never allocate for exec/text/data here.
 uint64
@@ -493,7 +621,7 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
     {
       // Load from executable similar to handle_page_fault, without PAGEFAULT log.
       struct proghdr *ph = &p->proghdrs[i];
-      char *mem = kalloc();
+      char *mem = kalloc_with_replacement(p);
       if (mem == 0)
         return 0;
       memset(mem, 0, PGSIZE);
@@ -538,8 +666,7 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
         return 0;
       }
       printf("[pid %d] LOADEXEC va=0x%lx\n", p->pid, va);
-      printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, va, p->next_fifo_seq);
-      p->next_fifo_seq++;
+      resident_add(p, va);
       return (uint64)mem;
     }
   }
@@ -547,7 +674,7 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
   // Heap page path
   if (va < p->sz)
   {
-    uint64 mem = (uint64)kalloc();
+    uint64 mem = (uint64)kalloc_with_replacement(p);
     if (mem == 0)
       return 0;
     memset((void *)mem, 0, PGSIZE);
@@ -556,6 +683,7 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
       kfree((void *)mem);
       return 0;
     }
+    resident_add(p, va);
     return mem;
   }
 
@@ -563,7 +691,7 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
   uint64 sp = p->trapframe ? p->trapframe->sp : 0;
   if (sp && va >= PGROUNDDOWN(sp - PGSIZE) && va < PGROUNDDOWN(sp))
   {
-    uint64 mem = (uint64)kalloc();
+    uint64 mem = (uint64)kalloc_with_replacement(p);
     if (mem == 0)
       return 0;
     memset((void *)mem, 0, PGSIZE);
@@ -572,6 +700,7 @@ vmfault(pagetable_t pagetable, uint64 va, int read)
       kfree((void *)mem);
       return 0;
     }
+    resident_add(p, va);
     return mem;
   }
 
@@ -645,10 +774,10 @@ int handle_page_fault(uint64 va, uint64 scause)
 
   printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=%s\n", p->pid, va, access_type, cause_str);
 
-  mem = kalloc();
+  mem = kalloc_with_replacement(p);
   if (mem == 0)
   {
-    printf("[pid %d] MEMFULL\n", p->pid);
+    // Couldn't free any memory via replacement; give up on this fault.
     setkilled(p);
     return -1;
   }
@@ -709,8 +838,7 @@ int handle_page_fault(uint64 va, uint64 scause)
     return -1;
   }
 
-  printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, va, p->next_fifo_seq);
-  p->next_fifo_seq++;
+  resident_add(p, va);
   return 0;
 }
 // ############## LLM Generated Code Ends ################

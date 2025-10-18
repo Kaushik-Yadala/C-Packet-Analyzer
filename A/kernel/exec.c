@@ -105,6 +105,7 @@ int kexec(char *path, char **argv)
       p->proghdrs[p->num_proghdrs].type = ph.type;
       p->proghdrs[p->num_proghdrs].paddr = ph.paddr;
       p->perms[p->num_proghdrs] = flags2perm(ph.flags);
+      p->next_fifo_seq = 0; // initialize FIFO sequence number
       p->num_proghdrs++;
     }
     // --- END OF NEW LOGIC ---
@@ -203,6 +204,12 @@ int kexec(char *path, char **argv)
   p->trapframe->epc = elf.entry; // initial program counter = ulib.c:start()
   p->trapframe->sp = sp;         // initial stack pointer
   proc_freepagetable(oldpagetable, oldsz);
+
+  // Reset resident set tracking on new image
+  acquire(&p->res_lock);
+  p->num_resident_pages = 0;
+  p->next_fifo_seq = 0;
+  release(&p->res_lock);
 
   return argc; // this ends up in a0, the first argument to main(argc, argv)
 

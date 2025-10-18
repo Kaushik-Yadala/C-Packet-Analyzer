@@ -93,6 +93,12 @@ enum procstate
   ZOMBIE
 };
 
+struct resident_page
+{
+  uint64 va;       // virtual address
+  uint64 fifo_seq; // sequence number for FIFO
+};
+
 // Per-process state
 struct proc
 {
@@ -120,10 +126,23 @@ struct proc
 
   // additions for DEMAND PAGING
   struct inode *exe_inode; // store the process executable metadata to copy into the pages when necessary
-  int next_fifo_seq;       // This is for FIFO page replacement {PAGE REPLACEMENT}
+  // ############## LLM Generated Code Begins ##############
+  //  Use 64-bit sequence number to handle wraparound naturally.
+  uint64 next_fifo_seq; // Per-process FIFO sequence counter (monotonic, wraps on overflow)
+  // ############## LLM Generated Code Ends ################
   //
   struct proghdr proghdrs[512]; // An array to hold the program's segments.
   int num_proghdrs;             // The number of valid segments stored in the array.
 
   int perms[512];
+
+// additions for PAGE REPLACEMENT FIFO
+// ############## LLM Generated Code Begins ##############
+#ifndef MAX_RESIDENT_PAGES
+#define MAX_RESIDENT_PAGES 512
+#endif
+  struct resident_page resident_pages[MAX_RESIDENT_PAGES]; // resident set
+  int num_resident_pages;
+  struct spinlock res_lock; // protects resident_pages, num_resident_pages, next_fifo_seq
+  // ############## LLM Generated Code Ends ################
 };
